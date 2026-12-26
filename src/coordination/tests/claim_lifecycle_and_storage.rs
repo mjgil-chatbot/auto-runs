@@ -316,8 +316,10 @@ fn reap_stale_claim_files_requeues_task_when_attempts_are_exhausted() {
     assert_eq!(reaped, 1);
 
     let loaded_task = load_task(&run.run_id, &task.task_id).unwrap();
-    assert_eq!(loaded_task.status, CoordinationTaskStatus::Queued);
-    assert_eq!(loaded_task.attempt_count, 2);
+    // Exhausted attempts must not be refunded: the task is blocked instead of
+    // looping back to Queued forever.
+    assert_eq!(loaded_task.status, CoordinationTaskStatus::Blocked);
+    assert_eq!(loaded_task.attempt_count, 3);
     assert_eq!(loaded_task.failure_kind, Some(TaskFailureKind::ClaimLost));
     assert_eq!(
         loaded_task.recovery_action,

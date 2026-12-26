@@ -364,6 +364,20 @@ fn prompt_track_identity(path: &str) -> Option<String> {
 
 pub fn make_task_session(task: &CoordinationTask) -> ChatSession {
     ChatSession {
+        notes: Default::default(),
+        prompt_augmentation: Default::default(),
+        minimax_model_id: None,
+        qwen_model_id: None,
+        codex_model_id: None,
+        codex_reasoning_effort: None,
+        nvidia_model_id: None,
+        gemini_model_id: None,
+        agy_model_id: None,
+        pioneer_model_id: None,
+        packet_model_id: None,
+        openrouter_chatbot_cli_model_id: None,
+        openrouter_chatbot_cli_session_id: None,
+        session_ids: Default::default(),
         id: task.task_id.clone(),
         name: format!("auto-task-{}", task.title),
         system_prompt: None,

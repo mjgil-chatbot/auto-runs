@@ -36,6 +36,9 @@ pub fn count_active_claims(run_id: &str) -> Result<usize> {
 /// operates on the durable claim files and transitions the actual task status
 /// back to `Queued` so it can be re-claimed.  Returns the count of reaped tasks.
 pub fn reap_stale_claim_files(run_id: &str) -> Result<usize> {
+    // Serialize against heartbeat refreshes: a worker cannot update its
+    // claim between the staleness check and the claim removal.
+    let _claim_refresh_lock = acquire_claim_refresh_lock(run_id)?;
     let entries = match fs::read_dir(claims_dir(run_id)) {
         Ok(entries) => entries,
         Err(_) => return Ok(0),
@@ -49,6 +52,13 @@ pub fn reap_stale_claim_files(run_id: &str) -> Result<usize> {
             continue;
         }
         let Some(claim) = load_claim_from_entry(&entry) else {
+            // A partially written or corrupt claim file must not wedge the
+            // task forever: if its mtime is stale, drop it so it can be
+            // re-claimed.
+            if entry_stale_at(&entry, now) {
+                let _ = fs::remove_file(entry.path());
+                reaped += 1;
+            }
             continue;
         };
         // Only reap claim files whose heartbeat is stale (no heartbeat for 5 min).
@@ -71,8 +81,14 @@ pub fn reap_stale_claim_files(run_id: &str) -> Result<usize> {
             continue;
         }
 
-        task.attempt_count = task.attempt_count.saturating_sub(1);
-        task.status = CoordinationTaskStatus::Queued;
+        // The attempt that was lost still counts against max_attempts so a
+        // repeatedly stalling worker cannot respawn without bound.
+        let attempts_exhausted = task.attempt_count >= task.max_attempts.max(1);
+        task.status = if attempts_exhausted {
+            CoordinationTaskStatus::Blocked
+        } else {
+            CoordinationTaskStatus::Queued
+        };
         task.claimed_by = None;
         task.artifact_summary =
             Some("Reaped after stale heartbeat — worker did not report progress.".to_string());
@@ -92,7 +108,7 @@ pub fn reap_stale_claim_files(run_id: &str) -> Result<usize> {
                 task.title,
                 claim.worker_pid.unwrap_or(claim.instance_pid),
                 TASK_HEARTBEAT_STALE_SECS,
-                "Queued",
+                if attempts_exhausted { "Blocked" } else { "Queued" },
                 task.attempt_count,
                 task.max_attempts.max(1),
             ),
@@ -102,6 +118,21 @@ pub fn reap_stale_claim_files(run_id: &str) -> Result<usize> {
     }
 
     Ok(reaped)
+}
+
+fn entry_stale_at(entry: &fs::DirEntry, now: DateTime<Utc>) -> bool {
+    let Ok(metadata) = entry.metadata() else {
+        return false;
+    };
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let modified: DateTime<Utc> = modified.into();
+    claim_heartbeat_stale_at_from(modified) < now
+}
+
+fn claim_heartbeat_stale_at_from(last_heartbeat_at: DateTime<Utc>) -> DateTime<Utc> {
+    last_heartbeat_at + chrono::Duration::seconds(TASK_HEARTBEAT_STALE_SECS)
 }
 
 fn claim_worker_pids_for_stop(claim: &TaskClaim) -> Vec<u32> {
@@ -171,7 +202,11 @@ pub fn has_conflicting_write_scope(
         if claim_heartbeat_stale_at(&claim) < now || claim.task_id == candidate_task_id {
             continue;
         }
-        let other_task = load_task(run_id, &claim.task_id)?;
+        let Ok(other_task) = load_task(run_id, &claim.task_id) else {
+            // Orphaned claim whose task file is gone: ignore it instead of
+            // failing the whole claim scan.
+            continue;
+        };
         if other_task.write_scope.is_empty() {
             continue;
         }

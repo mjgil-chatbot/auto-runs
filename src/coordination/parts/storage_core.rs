@@ -1,5 +1,7 @@
 use fs2::FileExt;
 
+static CLAIM_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn coordination_root_dir() -> PathBuf {
     config::shared_infra_dir().join("coordination")
 }
@@ -131,7 +133,10 @@ pub fn seed_council_run(run: &CoordinationRun) -> Result<()> {
         &format!(
             "Seeded Freeform Council: goal={}, turn_policy={}, max_turns={}",
             run.goal,
-            run.council_turn_policy.as_ref().map(|p| p.as_str()).unwrap_or("default"),
+            run.council_turn_policy
+                .as_ref()
+                .map(|p| p.as_str())
+                .unwrap_or("default"),
             run.council_max_turns.unwrap_or(40)
         ),
     )?;
@@ -155,7 +160,10 @@ pub fn load_events(
     let mut tail = limit.map(|_| std::collections::VecDeque::new());
 
     for line in reader.lines() {
-        if stop_signal.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) {
+        if stop_signal
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
             anyhow::bail!("load_events cancelled for run_id={}", run_id);
         }
         let line = line?;
@@ -193,22 +201,39 @@ pub fn create_claim_file(claim: &TaskClaim) -> Result<bool> {
     fs::create_dir_all(claims_dir(&claim.run_id))?;
     let path = claim_path(&claim.run_id, &claim.task_id);
     let json = serde_json::to_string_pretty(claim)?;
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
+    // Write the full claim to a unique temp file and hard-link it into place:
+    // readers never observe a partially written claim, and the link fails
+    // atomically if another instance already created the claim.
+    let tmp_path = path.with_extension(format!(
+        "json.tmp-{}-{}-{}",
+        std::process::id(),
+        claim.instance_pid,
+        CLAIM_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     {
-        Ok(mut file) => {
-            file.write_all(json.as_bytes())?;
-            Ok(true)
-        }
+        let mut tmp = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp.write_all(json.as_bytes())?;
+        tmp.sync_all()?;
+    }
+    let link_result = fs::hard_link(&tmp_path, &path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_result {
+        Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             // Emit a contention event for observability — does not fail the claim attempt.
             let msg = format!(
                 "claim contention on task {} by instance {} for provider {} — another instance won",
                 claim.task_id, claim.instance_pid, claim.provider
             );
-            let _ = append_event(&claim.run_id, "claim_contention", Some(&claim.task_id), &msg);
+            let _ = append_event(
+                &claim.run_id,
+                "claim_contention",
+                Some(&claim.task_id),
+                &msg,
+            );
             Ok(false)
         }
         Err(err) => Err(err.into()),
@@ -479,7 +504,8 @@ pub fn list_runs_from_index(idx: &StorageIndex, query: &RunQuery) -> Result<Vec<
             updated_at: row.get(6)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(anyhow::Error::from)
 }
 
 pub fn list_events_from_index(
@@ -530,7 +556,8 @@ pub fn list_events_from_index(
             at: row.get(8)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(anyhow::Error::from)
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(anyhow::Error::from)
 }
 
 /// Obtain a shared StorageIndex, returning None when the database is
