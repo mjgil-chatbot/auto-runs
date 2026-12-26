@@ -212,7 +212,14 @@ fn filter_gitignored_paths(root: &Path, files: Vec<String>) -> Result<Vec<String
             return Ok(files);
         };
         for file in &files {
-            writeln!(stdin, "{file}")?;
+            // `git check-ignore` exits immediately when the directory is not
+            // inside a git work tree, which closes the pipe before every path
+            // is written. A broken pipe here means "cannot ignore-filter", not
+            // a review failure: fall through and let the exit status (non-zero
+            // and not 1) return the unfiltered file list.
+            if writeln!(stdin, "{file}").is_err() {
+                break;
+            }
         }
     }
 

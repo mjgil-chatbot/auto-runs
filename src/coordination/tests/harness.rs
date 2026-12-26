@@ -15,6 +15,12 @@ impl EnvVarGuard {
         std::env::set_var(key, value);
         Self { key, previous }
     }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -151,12 +157,22 @@ esac
 }
 
 struct CoordinationTestFixture {
-    _env_lock: MutexGuard<'static, ()>,
+    // Every guard and temp dir is declared before `_env_lock`: fields drop in
+    // declaration order, so the environment (HOME, RUST_CHATBOT_DATA_DIR, ...)
+    // is restored and the temp directories are removed while the env lock is
+    // still held. Releasing the lock first would let the next test install
+    // its own HOME and then have this fixture restore the old value over it,
+    // which sends that test's writes into the real shared data directory.
     _home: EnvVarGuard,
     _home_dir: TempDir,
+    _data_dir: EnvVarGuard,
+    _remote_server_url: EnvVarGuard,
+    _remote_server_token: EnvVarGuard,
+    _remote_client_state: EnvVarGuard,
     _rust_scaffold: EnvVarGuard,
     _zig_scaffold: EnvVarGuard,
     workspace: TempDir,
+    _env_lock: MutexGuard<'static, ()>,
 }
 
 impl CoordinationTestFixture {
@@ -174,18 +190,29 @@ impl CoordinationTestFixture {
         let rust_root = home.path().join("git/rust-project-scaffold");
         let zig_root = home.path().join("git/zig-project-scaffold");
         seed_test_project_scaffolds(&rust_root, &zig_root);
+        let home_guard = EnvVarGuard::set("HOME", home.path());
+        // Point every shared-data override at the fixture's temp home so the
+        // test can never read or write the user-level data directory or a
+        // remote-mode client state directory.
+        let data_dir_guard = EnvVarGuard::set("RUST_CHATBOT_DATA_DIR", home.path());
+        let remote_server_url = EnvVarGuard::remove("RUST_CHATBOT_SERVER_URL");
+        let remote_server_token = EnvVarGuard::remove("RUST_CHATBOT_SERVER_TOKEN_FILE");
+        let remote_client_state = EnvVarGuard::remove("RUST_CHATBOT_CLIENT_STATE_DIR");
         let rust_scaffold = EnvVarGuard::set("AUTO_RUNS_RUST_SCAFFOLD_ROOT", &rust_root);
         let zig_scaffold = EnvVarGuard::set("AUTO_RUNS_ZIG_SCAFFOLD_ROOT", &zig_root);
-        let home_guard = EnvVarGuard::set("HOME", home.path());
         fs::create_dir_all(workspace.path().join("src")).unwrap();
         fs::write(workspace.path().join("src/lib.rs"), "pub fn sample() {}\n").unwrap();
         Self {
-            _env_lock: env_lock,
             _home: home_guard,
             _home_dir: home,
+            _data_dir: data_dir_guard,
+            _remote_server_url: remote_server_url,
+            _remote_server_token: remote_server_token,
+            _remote_client_state: remote_client_state,
             _rust_scaffold: rust_scaffold,
             _zig_scaffold: zig_scaffold,
             workspace,
+            _env_lock: env_lock,
         }
     }
 

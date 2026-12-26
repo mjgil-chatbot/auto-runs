@@ -269,10 +269,14 @@ mod lifecycle_routing_tests {
 
     #[test]
     fn validate_run_input_allows_perf_hill_climber() {
+        // Use a temporary git repository rather than the test process's
+        // working directory so the test does not depend on the surrounding
+        // checkout (or on git's safe.directory ownership rules).
+        let workspace = init_git_workspace();
         validate_run_input(&UpsertRunInput {
             existing_run_id: None,
             root_chat_id: "chat".to_string(),
-            workspace_path: ".".to_string(),
+            workspace_path: workspace.path().display().to_string(),
             execution_environment: AutonomousExecutionEnvironment::Host,
             runsc_workspace_includes: Vec::new(),
             provider: "codex".to_string(),
